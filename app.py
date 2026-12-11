@@ -8,11 +8,11 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 app = Flask(__name__)
 
-# ড্যাশবোর্ড লিংক (দুই অংশে দেওয়া হয়েছে যাতে অটো-ফরম্যাটিংয়ে না ভাঙে)
-DOMAIN = "https://registercamp.com"
-DASHBOARD_URL = "https://" + DOMAIN + "/cp/icc/"
+# লিংক যাতে অটো-ফরম্যাটিংয়ে না ভাঙে তাই দুই অংশে দেওয়া হলো
+SUB = "sip."
+HOST = "registercamp.com"
+DASHBOARD_URL = "https://" + SUB + HOST + "/cp/icc/"
 
-# Render-এর Environment Variables থেকে কুকি নেবে
 COOKIE_VAL = os.environ.get("VSM_COOKIE", "").strip()
 
 @app.route('/')
@@ -21,13 +21,12 @@ def get_vsm_balance():
         xml_err = '<?xml version="1.0" encoding="utf-8"?><response><error>1</error><balanceString>Cookie Missing</balanceString></response>'
         return Response(xml_err, mimetype='text/xml')
 
-    # যদি শুধু মান দেওয়া থাকে তবে সামনে vsmapp= যোগ করে নেবে
     cookie_header = COOKIE_VAL if "vsmapp=" in COOKIE_VAL else f"vsmapp={COOKIE_VAL}"
 
     headers = {
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Cookie": cookie_header,
-        "Referer": "https://" + DOMAIN + "/",
+        "Referer": "https://" + SUB + HOST + "/",
         "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
     }
 
@@ -35,15 +34,12 @@ def get_vsm_balance():
         res = requests.get(DASHBOARD_URL, headers=headers, timeout=15, verify=False, allow_redirects=True)
         html_text = res.text
 
-        # যদি লগআউট হয়ে লগইন পেজে চলে যায়
         if "Log in to your account" in html_text or "Enter password" in html_text:
             xml_err = '<?xml version="1.0" encoding="utf-8"?><response><error>1</error><balanceString>Session Expired</balanceString></response>'
             return Response(xml_err, mimetype='text/xml')
 
-        # HTML পেজ থেকে "Client Balance" এর পরের টাকা (যেমন 17.85 BDT) খুঁজে বের করা
         match = re.search(r'Client Balance.*?([\d,]+\.\d+)\s*BDT', html_text, re.DOTALL | re.IGNORECASE)
         if not match:
-            # বিকল্পভাবে পেজে থাকা প্রথম BDT ব্যালেন্স খোঁজা
             match = re.search(r'([\d,]+\.\d+)\s*BDT', html_text)
 
         if match:
@@ -55,7 +51,7 @@ def get_vsm_balance():
             return Response(xml_err, mimetype='text/xml')
 
     except Exception as e:
-        xml_err = '<?xml version="1.0" encoding="utf-8"?><response><error>1</error><balanceString>Error</balanceString></response>'
+        xml_err = f'<?xml version="1.0" encoding="utf-8"?><response><error>1</error><balanceString>Err: {str(e)[:40]}</balanceString></response>'
         return Response(xml_err, mimetype='text/xml')
 
 if __name__ == '__main__':
