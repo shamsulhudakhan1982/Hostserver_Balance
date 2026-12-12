@@ -28,12 +28,38 @@ def xml_response(balance_string: str, error: int = 0) -> Response:
     return Response(xml, mimetype="application/xml; charset=utf-8")
 
 
-def fetch_hostserver_balance():
+def extract_client_balance(html_text: str):
+    if not html_text:
+        return None
+
+    # HTML-এ "Client Balance"-এর কাছাকাছি অংশ থেকে মান খোঁজা
+    m_html = re.search(
+        r"Client\s*Balance.*?(?:fs-3|fw-bold|<div[^>]*>)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:BDT|৳)?",
+        html_text,
+        re.I | re.S,
+    )
+    if m_html:
+        return m_html.group(1)
+
+    soup = BeautifulSoup(html_text, "html.parser")
+    full_text = re.sub(r"\s+", " ", soup.get_text(" ", strip=True))
+    m_txt = re.search(
+        r"Client\s*Balance\s*(?:is|:|-)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:BDT|৳)?",
+        full_text,
+        re.I,
+    )
+    if m_txt:
+        return m_txt.group(1)
+
+    return None
+
+
+def build_session_and_fetch():
     user = os.getenv("VOIP_USER", "").strip()
     password = os.getenv("VOIP_PASS", "").strip()
 
     if not user or not password:
-        return "Login Not Configured", 1
+        return "Login Not Configured", 1, {}
 
     session = requests.Session()
     session.headers.update({
@@ -41,7 +67,9 @@ def fetch_hostserver_balance():
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://sip.registercamp.com",
     })
 
     try:
@@ -52,51 +80,79 @@ def fetch_hostserver_balance():
         form = soup.find("form")
         post_url = LOGIN_URL
         payload = {}
+        form_inputs = []
 
         if form:
             action = (form.get("action") or "").strip()
             if action and action != "#":
                 post_url = urljoin(LOGIN_URL, action)
 
-            for inp in form.find_all("input"):
+            for inp in form.find_all(["input", "select"]):
                 name = inp.get("name")
                 if not name:
                     continue
                 inp_type = (inp.get("type") or "text").lower()
                 val = inp.get("value") or ""
+                form_inputs.append({"name": name, "type": inp_type})
 
                 if inp_type == "password":
                     payload[name] = password
                 elif inp_type == "hidden":
                     payload[name] = val
                 elif not val and re.search(
-                    r"(user|login|phone|mobile|sip|email|account)", name, re.I
+                    r"(user|login|phone|mobile|sip|email|account|id)", name, re.I
                 ):
                     payload[name] = user
                 else:
                     payload[name] = val
 
-        if not any(re.search(r"(user|login|phone|mobile|sip|email|account)", k, re.I) for k in payload):
+        if not any(re.search(r"(user|login|phone|mobile|sip|email|account|id)", k, re.I) for k in payload):
             payload["username"] = user
         if not any(re.search(r"pass", k, re.I) for k in payload):
             payload["password"] = password
 
-        session.post(post_url, data=payload, headers={"Referer": LOGIN_URL}, timeout=20)
+        r_post = session.post(
+            post_url,
+            data=payload,
+            headers={"Referer": LOGIN_URL},
+            timeout=20,
+            allow_redirects=True,
+        )
 
-        r_dash = session.get(DASHBOARD_URL, headers={"Referer": post_url}, timeout=20)
-        r_dash.raise_for_status()
+        # প্রথমে POST রেসপন্সেই ড্যাশবোর্ড/ব্যালেন্স এসেছে কি না দেখা
+        bal = extract_client_balance(r_post.text)
+        final_html = r_post.text
+        final_url = str(r_post.url)
+        dash_status = r_post.status_code
 
-        dash_soup = BeautifulSoup(r_dash.text, "html.parser")
-        full_text = re.sub(r"\s+", " ", dash_soup.get_text(" ", strip=True))
+        if not bal:
+            r_dash = session.get(DASHBOARD_URL, headers={"Referer": post_url}, timeout=20)
+            dash_status = r_dash.status_code
+            final_url = str(r_dash.url)
+            final_html = r_dash.text
+            bal = extract_client_balance(final_html)
 
-        match = re.search(r"Client Balance\s*([0-9]+(?:\.[0-9]+)?)", full_text, re.I)
-        if match:
-            return f"৳{match.group(1)}", 0
+        title_match = re.search(r"<title[^>]*>(.*?)</title>", final_html or "", re.I | re.S)
+        page_title = re.sub(r"\s+", " ", title_match.group(1)).strip() if title_match else ""
 
-        return "Session Expired", 1
+        debug_info = {
+            "login_status": r_login.status_code,
+            "post_url": post_url,
+            "post_status": r_post.status_code,
+            "final_url": final_url,
+            "dash_status": dash_status,
+            "page_title": page_title,
+            "form_inputs": form_inputs,
+            "cookies_count": len(session.cookies),
+        }
 
-    except requests.RequestException:
-        return "Connection Failed", 1
+        if bal:
+            return f"৳{bal}", 0, debug_info
+
+        return "Session Expired", 1, debug_info
+
+    except requests.RequestException as e:
+        return "Connection Failed", 1, {"error": str(e)}
 
 
 @app.route("/")
@@ -106,8 +162,14 @@ def home():
 
 @app.route("/balance")
 def balance():
-    bal_str, err = fetch_hostserver_balance()
+    bal_str, err, _ = build_session_and_fetch()
     return xml_response(bal_str, err)
+
+
+@app.route("/debug-check")
+def debug_check():
+    bal_str, err, info = build_session_and_fetch()
+    return jsonify({"balanceString": bal_str, "error": err, "debug": info})
 
 
 if __name__ == "__main__":
